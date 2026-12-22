@@ -102,7 +102,7 @@ describe('IssuesService.processLogEntry concurrency semantics', () => {
   });
 
   it('updates an existing issue with atomic increment and GREATEST/LEAST timestamps', async () => {
-    selectResults = [[existingIssue], [{ userId: 'user-1', sessionId: 'session-1' }]];
+    selectResults = [[existingIssue], [{ users: 1, sessions: 1 }]];
     insertResults = [[{ id: 'occ-1' }]];
 
     const id = await service.processLogEntry(logEntry as any);
@@ -120,6 +120,41 @@ describe('IssuesService.processLogEntry concurrency semantics', () => {
     expect(opsInTx).toEqual(['insert', 'update']);
   });
 
+  it('keeps the stored affected counts without a recount for an entry with no user or session', async () => {
+    selectResults = [[{ ...existingIssue, affectedUsersCount: 3, affectedSessionsCount: 4 }]];
+    insertResults = [[{ id: 'occ-1' }]];
+
+    await service.processLogEntry({ ...logEntry, userId: null, sessionId: null } as any);
+
+    // only the fingerprint lookup; no query over the issue's occurrences
+    expect(mockDb.select).toHaveBeenCalledTimes(1);
+    const set = updateSet.mock.calls[0]![0];
+    expect(set.affectedUsersCount).toBe(3);
+    expect(set.affectedSessionsCount).toBe(4);
+    expect(render(set.occurrenceCount).sql).toMatch(/\+ 1/);
+  });
+
+  it('counts distinct users and sessions in SQL instead of loading occurrence rows', async () => {
+    selectResults = [[existingIssue], [{ users: 7, sessions: 9 }]];
+    insertResults = [[{ id: 'occ-1' }]];
+
+    await service.processLogEntry(logEntry as any);
+
+    const fields = mockDb.select.mock.calls[1]![0] as Record<string, unknown>;
+    expect(Object.keys(fields).sort()).toEqual(['sessions', 'users']);
+    expect(render(fields['users']).sql).toMatch(
+      /count\(distinct "issue_occurrences"\."user_id"\)/i
+    );
+    expect(render(fields['sessions']).sql).toMatch(
+      /count\(distinct "issue_occurrences"\."session_id"\)/i
+    );
+    const set = updateSet.mock.calls[0]![0];
+    expect(set.affectedUsersCount).toBe(7);
+    expect(set.affectedSessionsCount).toBe(9);
+    // the count runs inside the same transaction as the occurrence insert and update
+    expect(opsInTx).toEqual(['insert', 'update']);
+  });
+
   it('does not bump counters when the occurrence was already recorded', async () => {
     selectResults = [[existingIssue]];
     insertResults = [[]]; // ON CONFLICT DO NOTHING returned no row
@@ -131,11 +166,7 @@ describe('IssuesService.processLogEntry concurrency semantics', () => {
   });
 
   it('creates a new issue with count 0 and its first occurrence in one transaction', async () => {
-    selectResults = [
-      [],
-      [{ providerId: 'sonarr' }],
-      [{ userId: 'user-1', sessionId: 'session-1' }],
-    ];
+    selectResults = [[], [{ providerId: 'sonarr' }], [{ users: 1, sessions: 1 }]];
     insertResults = [
       [{ id: 'new-issue', severity: 'high', occurrenceCount: 0 }],
       [{ id: 'occ-1' }],
@@ -189,12 +220,7 @@ describe('IssuesService.processLogEntry concurrency semantics', () => {
 
   it('attaches to the winner when a concurrent insert created the same fingerprint', async () => {
     // 1: initial lookup (none), 2: server lookup, 3: re-select after lost race, 4: occurrences
-    selectResults = [
-      [],
-      [{ providerId: 'sonarr' }],
-      [existingIssue],
-      [{ userId: 'user-1', sessionId: 'session-1' }],
-    ];
+    selectResults = [[], [{ providerId: 'sonarr' }], [existingIssue], [{ users: 1, sessions: 1 }]];
     insertResults = [[] /* issue insert lost the race */, [{ id: 'occ-1' }]];
 
     const result = await service.processLogEntryDetailed(logEntry as any);
