@@ -959,7 +959,7 @@ describe('IssuesService', () => {
         let result: any[] = [];
         if (callCount === 1)
           result = [existingIssue]; // existing issue
-        else if (callCount === 2) result = [{ userId: 'user-1', sessionId: 'session-1' }]; // occurrences
+        else if (callCount === 2) result = [{ users: 1, sessions: 1 }]; // distinct counts
         return {
           from: vi.fn().mockReturnThis(),
           where: vi.fn().mockReturnThis(),
@@ -1116,17 +1116,14 @@ describe('IssuesService', () => {
         },
       ];
 
-      const mockOccurrences = [
-        { userId: 'user-1', sessionId: 'session-1' },
-        { userId: 'user-2', sessionId: 'session-2' },
-      ];
+      const mockAffected = [{ users: 2, sessions: 2 }];
 
       let selectCallCount = 0;
       mockDb.select = vi.fn().mockImplementation(() => {
         selectCallCount++;
         let result: any[] = [];
         if (selectCallCount === 1) result = mockIssues;
-        else if (selectCallCount === 2) result = mockOccurrences;
+        else if (selectCallCount === 2) result = mockAffected;
         else if (selectCallCount === 3)
           result = [{ issue: { ...mockIssues[0], occurrenceCount: 8 }, serverName: 'Test' }];
         else if (selectCallCount === 4)
@@ -1325,7 +1322,7 @@ describe('IssuesService', () => {
             },
           ];
         else if (selectCallCount === 4) result = [existingIssue];
-        else if (selectCallCount === 5) result = [{ userId: 'user-1', sessionId: 'session-1' }];
+        else if (selectCallCount === 5) result = [{ users: 1, sessions: 1 }];
         else result = [];
         return {
           from: vi.fn().mockReturnThis(),

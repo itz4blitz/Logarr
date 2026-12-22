@@ -384,30 +384,20 @@ export class IssuesService {
       return issue.id;
     }
 
-    const affectedUsers = new Set<string>();
-    const affectedSessions = new Set<string>();
-
-    const occurrences = await db
-      .select({
-        userId: schema.issueOccurrences.userId,
-        sessionId: schema.issueOccurrences.sessionId,
-      })
-      .from(schema.issueOccurrences)
-      .where(eq(schema.issueOccurrences.issueId, issue.id));
-
-    occurrences.forEach((o) => {
-      if (o.userId) affectedUsers.add(o.userId);
-      if (o.sessionId) affectedSessions.add(o.sessionId);
-    });
-
-    if (logEntry.userId) affectedUsers.add(logEntry.userId);
-    if (logEntry.sessionId) affectedSessions.add(logEntry.sessionId);
+    // An entry without a user or session cannot change the distinct counts, so the
+    // stored ones are kept. Otherwise they are counted in Postgres: loading every
+    // occurrence row into Node made each new occurrence O(occurrences), and a noisy
+    // issue with hundreds of thousands of rows pinned the backend CPU.
+    const affected =
+      logEntry.userId || logEntry.sessionId
+        ? await this.countAffected(db, [issue.id])
+        : { users: issue.affectedUsersCount, sessions: issue.affectedSessionsCount };
 
     const newImpactScore = this.calculateImpactScore(
       issue.severity,
       issue.occurrenceCount + 1,
-      affectedUsers.size,
-      affectedSessions.size,
+      affected.users,
+      affected.sessions,
       0 // Just happened - recency is 0 hours
     );
 
@@ -424,14 +414,32 @@ export class IssuesService {
           firstSeen: sql`LEAST(${schema.issues.firstSeen}, ${iso}::timestamptz)`,
         }),
         occurrenceCount: sql`${schema.issues.occurrenceCount} + 1`,
-        affectedUsersCount: affectedUsers.size,
-        affectedSessionsCount: affectedSessions.size,
+        affectedUsersCount: affected.users,
+        affectedSessionsCount: affected.sessions,
         impactScore: newImpactScore,
         updatedAt: new Date(),
       })
       .where(eq(schema.issues.id, issue.id));
 
     return issue.id;
+  }
+
+  /**
+   * Distinct users and sessions across the occurrences of the given issues, counted in
+   * Postgres so only two numbers cross the wire however many occurrences there are.
+   */
+  private async countAffected(
+    db: Pick<typeof this.db, 'select'>,
+    issueIds: string[]
+  ): Promise<{ users: number; sessions: number }> {
+    const [row] = await db
+      .select({
+        users: sql<number>`count(distinct ${schema.issueOccurrences.userId})::int`,
+        sessions: sql<number>`count(distinct ${schema.issueOccurrences.sessionId})::int`,
+      })
+      .from(schema.issueOccurrences)
+      .where(inArray(schema.issueOccurrences.issueId, issueIds));
+    return { users: Number(row?.users ?? 0), sessions: Number(row?.sessions ?? 0) };
   }
 
   /**
@@ -653,18 +661,7 @@ export class IssuesService {
     const lastSeen = new Date(Math.max(...issues.map((i) => new Date(i.lastSeen).getTime())));
 
     // Get unique affected users/sessions from all issues
-    const allOccurrences = await this.db
-      .select({
-        userId: schema.issueOccurrences.userId,
-        sessionId: schema.issueOccurrences.sessionId,
-      })
-      .from(schema.issueOccurrences)
-      .where(inArray(schema.issueOccurrences.issueId, issueIds));
-
-    const affectedUsers = new Set(allOccurrences.filter((o) => o.userId).map((o) => o.userId));
-    const affectedSessions = new Set(
-      allOccurrences.filter((o) => o.sessionId).map((o) => o.sessionId)
-    );
+    const affected = await this.countAffected(this.db, issueIds);
 
     // Move all occurrences to primary issue
     await this.db
@@ -677,8 +674,8 @@ export class IssuesService {
     const newImpactScore = this.calculateImpactScore(
       primaryIssue.severity,
       totalOccurrences,
-      affectedUsers.size,
-      affectedSessions.size,
+      affected.users,
+      affected.sessions,
       hoursSinceLastSeen
     );
 
@@ -689,8 +686,8 @@ export class IssuesService {
         firstSeen,
         lastSeen,
         occurrenceCount: totalOccurrences,
-        affectedUsersCount: affectedUsers.size,
-        affectedSessionsCount: affectedSessions.size,
+        affectedUsersCount: affected.users,
+        affectedSessionsCount: affected.sessions,
         impactScore: newImpactScore,
         updatedAt: new Date(),
       })
